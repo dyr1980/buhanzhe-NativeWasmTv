@@ -126,25 +126,32 @@ final class Channel {
             return "";
         }
         String value = sourceUrl.trim();
+        if (isLocalMediaUrl(value)) return "file:" + value.substring(5).replace(" ", "%20");
         String lower = value.toLowerCase(Locale.US);
-        if (lower.startsWith("webview://")) {
+        boolean webPage = lower.startsWith("webview://");
+        if (webPage) {
             value = value.substring("webview://".length());
             lower = value.toLowerCase(Locale.US);
         }
         int fragment = value.indexOf('#');
+        String route = "";
         if (fragment >= 0) {
+            // SPA routes (including their query) select different channels.
+            // Keep their exact case/encoding; media-only anchors remain aliases.
+            if (webPage || value.startsWith("#/", fragment) || value.startsWith("#!", fragment))
+                route = value.substring(fragment);
             value = value.substring(0, fragment);
             lower = value.toLowerCase(Locale.US);
         }
         if (lower.indexOf("yangshipin.cn") >= 0) {
             String pid = queryValue(lower, "pid");
             if (pid.length() > 0) {
-                return "yangshipin:pid=" + pid;
+                return "yangshipin:pid=" + pid + route;
             }
         }
         String cctvStream = cctvStreamKey(lower);
         if (cctvStream.length() > 0) {
-            return "cctv:stream=" + cctvStream;
+            return "cctv:stream=" + cctvStream + route;
         }
         value = value.replace("://www.yangshipin.cn", "://yangshipin.cn")
                 .replace("://www.tv.cctv.com", "://tv.cctv.com");
@@ -152,7 +159,17 @@ final class Channel {
         while (value.endsWith("/")) {
             value = value.substring(0, value.length() - 1);
         }
-        return value.toLowerCase(Locale.US);
+        return value.toLowerCase(Locale.US) + route;
+    }
+
+    private static final java.util.regex.Pattern LOCAL_MEDIA_URL = java.util.regex.Pattern.compile(
+            "(?i)file:///(?!/)[^\\x00-\\x1f<>\"\\\\^`{}|?#]+");
+    private static final java.util.regex.Pattern INVALID_LOCAL_ESCAPE =
+            java.util.regex.Pattern.compile("(?i)%(?![0-9a-f]{2})|%00");
+
+    static boolean isLocalMediaUrl(String url) {
+        return url != null && !url.endsWith("/") && LOCAL_MEDIA_URL.matcher(url).matches()
+                && !INVALID_LOCAL_ESCAPE.matcher(url).find();
     }
 
     /**

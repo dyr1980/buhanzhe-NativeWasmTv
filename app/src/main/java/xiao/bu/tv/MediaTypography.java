@@ -1,29 +1,37 @@
 package xiao.bu.tv;
 
-import android.content.Context;
-import android.graphics.Typeface;
 import android.text.SpannableString;
 import android.text.Spanned;
+import android.text.TextPaint;
+import android.text.style.MetricAffectingSpan;
 import android.text.style.RelativeSizeSpan;
-import android.text.style.TypefaceSpan;
 
-/** Song-style film titles, with episode labels on the same baseline in sans serif. */
+/** Size secondary labels and vertically center the episode number beside the title. */
 final class MediaTypography {
-    private static Typeface display;
-    static synchronized Typeface display(Context context) {
-        if (display == null) {
-            try { display = Typeface.createFromAsset(context.getAssets(), "fonts/arphic-gbsn00lp.ttf"); }
-            catch (RuntimeException unavailable) { display = Typeface.SERIF; }
+    private static final float SUFFIX_SCALE = .58f;
+    private static final RelativeSizeSpan SMALL_SUFFIX = new RelativeSizeSpan(SUFFIX_SCALE);
+    private static final MetricAffectingSpan CENTERED_EPISODE = new MetricAffectingSpan() {
+        @Override public void updateDrawState(TextPaint paint) { resize(paint); }
+        @Override public void updateMeasureState(TextPaint paint) { resize(paint); }
+
+        private void resize(TextPaint paint) {
+            float titleCenter = (paint.ascent() + paint.descent()) / 2f;
+            paint.setTextSize(paint.getTextSize() * SUFFIX_SCALE);
+            float episodeCenter = (paint.ascent() + paint.descent()) / 2f;
+            paint.baselineShift += Math.round(titleCenter - episodeCenter);
         }
-        return display;
+    };
+
+    static boolean hasEpisodeNumber(String title) {
+        return title.contains(" · 第 ") && title.endsWith(" 集");
     }
+
     static CharSequence title(String value) {
-        SpannableString text = new SpannableString(value);
         int separator = value.lastIndexOf(" · ");
-        if (separator > 0) {
-            text.setSpan(new RelativeSizeSpan(.58f), separator, value.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            text.setSpan(new TypefaceSpan("sans-serif"), separator, value.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        }
+        if (separator <= 0) return value;
+        SpannableString text = new SpannableString(value);
+        text.setSpan(hasEpisodeNumber(value) ? CENTERED_EPISODE : SMALL_SUFFIX, separator,
+                value.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         return text;
     }
 }

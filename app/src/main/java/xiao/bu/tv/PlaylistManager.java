@@ -1011,7 +1011,7 @@ final class PlaylistManager {
             }
             if (!isSupportedLocation(location)) {
                 throw new JSONException("“" + (name.length() == 0 ? "频道源" : name)
-                        + "”需要频道列表地址、本地文件或完整的 RTP/UDP/RTSP 频道地址");
+                        + "”需要频道列表地址、本地文件或完整的 RTP/UDP/RTSP/RTMP 频道地址");
             }
             if (name.length() == 0) {
                 name = "频道源 " + (result.size() + 1);
@@ -1706,7 +1706,7 @@ final class PlaylistManager {
                 String value = line.substring(comma + 1).trim();
                 // Accept empty CSV fields produced by PHP/TXT playlist generators.
                 // Preserve every character inside a real URL (including query commas).
-                value = value.replaceFirst("(?i)^(?:,\\s*)+(?=(?:https?|rtmps?|rtmpt|rtsp|rtp|udp|tvbus|sop|webview)://)", "");
+                value = value.replaceFirst("(?i)^(?:,\\s*)+(?=(?:https?|rtmps?|rtmpt|rtsp|rtp|udp|tvbus|sop|webview|file)://)", "");
                 if (value.matches("(?i)#genre#(?:\\s*,\\s*)*")) {
                     currentGroup = name.length() == 0 ? "在线频道" : name;
                 } else if (isStreamUrl(value)) {
@@ -1718,7 +1718,7 @@ final class PlaylistManager {
             }
         }
         if (count == 0) {
-            throw new IOException("频道源中没有找到可播放的 HTTP、RTP、UDP、RTSP、RTMP 或 WebView 地址");
+            throw new IOException("频道源中没有找到可播放的 HTTP、RTP、UDP、RTSP、RTMP、WebView 或本地文件地址");
         }
         ChannelCatalog.Group[] result = new ChannelCatalog.Group[groups.size()];
         int index = 0;
@@ -1903,6 +1903,7 @@ final class PlaylistManager {
                 || value.startsWith("rtmps://")
                 || value.startsWith("rtp://") || value.startsWith("udp://")
                 || value.startsWith("rtsp://") || value.startsWith("tvbus://") || value.startsWith("sop://")
+                || Channel.isLocalMediaUrl(text)
                 || JarChannelSource.matches(text)
                 || value.startsWith("webview://http://")
                 || value.startsWith("webview://https://");

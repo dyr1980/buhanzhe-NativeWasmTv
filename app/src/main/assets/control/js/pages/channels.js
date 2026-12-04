@@ -247,10 +247,17 @@ function addRecommendedSource(source) {
 }
 
 function removePlaylistSource(index) {
-  if (mergeBusy || playlistFileBusy) return;
-  playlistSources.splice(index, 1);
-  saveChannelDraft();
-  renderPlaylistSources();
+  var source = playlistSources[index];
+  if (!source || mergeBusy || playlistFileBusy) return;
+  var name = String(source.name || "").trim();
+  NtvDialogs.confirm("确定删除" + (name ? "频道来源“" + name + "”" : "这条频道来源") + "？", function (accepted) {
+    if (!accepted || mergeBusy || playlistFileBusy) return;
+    var currentIndex = playlistSources.indexOf(source);
+    if (currentIndex < 0) return;
+    playlistSources.splice(currentIndex, 1);
+    saveChannelDraft();
+    renderPlaylistSources();
+  });
 }
 
 function setPlaylistSourceEditing(source, editing) {
@@ -333,6 +340,7 @@ function renderPlaylistSources() {
       setPlaylistSourceEditing(this._source, !this._source._editing);
     };
     var remove = document.createElement("button");
+    remove.type = "button";
     remove.className = "source-delete";
     remove.textContent = "删除";
     remove.disabled = mergeBusy;
@@ -351,7 +359,7 @@ function renderPlaylistSources() {
     location.setAttribute("aria-label","频道源地址");
     location.type = "text";
     location.inputMode = "url";
-    location.placeholder = "频道列表地址或 RTP / UDP / RTSP 频道地址";
+    location.placeholder = "频道列表地址或 RTP / UDP / RTSP / RTMP 频道地址";
     location.value = source.location || "";
     location.disabled = mergeBusy;
     location._source = source;
@@ -624,6 +632,11 @@ function isLocalPlaylistLocation(location) {
   return /^(file|content):\/\//i.test(location) || location.charAt(0) === "/";
 }
 
+function isLocalMediaUrl(value) {
+  return /^file:\/\/\/(?!\/)[^\x00-\x1f<>"\\^`{}|?#]+$/i.test(value)
+    && !/%(?![0-9a-f]{2})|%00/i.test(value) && !/\/$/.test(value);
+}
+
 function playlistFormatError(source, line, value, reason) {
   var error = new Error("来源：" + (source.name || "频道来源") + (line ? " · 第 " + line + " 行" : "")
     + "\n错误内容：" + (value == null || value === "" ? "（空）" : value)
@@ -632,19 +645,24 @@ function playlistFormatError(source, line, value, reason) {
   return error;
 }
 
+function isDirectLiveSource(value) {
+  return /^(rtp|udp|rtsp|rtmps?|rtmpt):\/\//i.test(value);
+}
+
 function playlistAddressProblem(value, sourceLocation) {
   var text = String(value || "").replace(/^\s+|\s+$/g, "");
   if (!text) return "请填写地址，或通过“本地”按钮选择频道文件";
   if (/#genre#/i.test(text)) return "#genre# 是分组标记，应单独写成“分组名称,#genre#”，不能拼在地址后面";
   if (/^\[.*\]\(/.test(text)) return "请填写纯网址，不要粘贴 Markdown 的 [文字](网址) 格式";
   if (sourceLocation && isLocalPlaylistLocation(text)) return "";
+  if (!sourceLocation && /^file:/i.test(text)) return isLocalMediaUrl(text) ? "" : "请填写有效的本地媒体路径，例如 file:///storage/影片.mp4";
   if (/[\s<>"\\^`{}|]/.test(text)) return "网址包含空格或非法字符，请使用编码后的完整网址";
   if (/%(?![0-9a-f]{2})/i.test(text)) return "百分号后需要两位十六进制编码，例如空格应写为 %20";
   if (text.indexOf("#") !== text.lastIndexOf("#")) return "网址中包含重复的 # 分隔符";
   if (/^webview:\/\//i.test(text) && !sourceLocation) text = text.replace(/^webview:\/\//i, "");
   var absolute = /^(https?|rtmps?|rtmpt|rtsp|rtp|udp|tvbus|sop):\/\/([^/?#]+)/i.exec(text);
   if (absolute) {
-    if (/^(rtp|udp|rtsp)$/i.test(absolute[1])) {
+    if (isDirectLiveSource(text)) {
       // Legacy URL constructors can reject native protocols. Validate the endpoint
       // without rewriting multicast @ notation, IPv6, ports or query parameters.
       var authority = absolute[2].substring(absolute[2].lastIndexOf("@") + 1),
@@ -707,7 +725,7 @@ function githubProxySourceUrl(value) {
 }
 
 function requestPlaylistText(source, done, browserFirst, sharedDeadline) {
-  if (/^(rtp|udp|rtsp):\/\//i.test(source.location)) {
+  if (isDirectLiveSource(source.location)) {
     done(null, "#EXTM3U\n#EXTINF:-1," + String(source.name || "直播频道").replace(/[\r\n]/g, " ")
       + "\n" + source.location + "\n");
     return;
@@ -852,6 +870,7 @@ function playlistAttribute(line, name) {
 
 function playlistStreamUrl(value, base) {
   var text = String(value || "").replace(/^\s+|\s+$/g, "");
+  if (isLocalMediaUrl(text)) return "file:" + text.substring(5);
   if (/^(https?|rtmps?|rtmpt|rtsp|rtp|udp|tvbus|sop|webview):\/\//i.test(text) ||
       /^ntv-plugin:\/\/local\/(bl|tvbox|folia|folia-full)\.jar(?:\?|$)/.test(text)) return text;
   if (!/^https?:\/\//i.test(base)) return "";
@@ -967,7 +986,7 @@ function parsePlaylistOnPhone(text, source) {
       continue;
     }
     // Ignore empty columns before an explicit URL, never commas inside its query.
-    value = value.replace(/^(?:,\s*)+(?=(?:https?|rtmps?|rtmpt|rtsp|rtp|udp|tvbus|sop|webview):\/\/)/i, "");
+    value = value.replace(/^(?:,\s*)+(?=(?:https?|rtmps?|rtmpt|rtsp|rtp|udp|tvbus|sop|webview|file):\/\/)/i, "");
     url = stream(value, i + 1, lines[i]);
     if (url)
       entries.push({
@@ -989,12 +1008,17 @@ function canonicalPlaylistText(value) {
 }
 
 function canonicalPlaylistUrl(value) {
-  var text = String(value || "")
-    .replace(/^webview:\/\//i, "")
-    .replace(/#.*$/, "")
-    .replace(/\/$/, "")
-    .toLowerCase();
-  return text;
+  var text = String(value || "").trim();
+  if (isLocalMediaUrl(text)) return "file:" + text.substring(5).replace(/ /g, "%20");
+  var webPage = /^webview:\/\//i.test(text);
+  if (webPage) text = text.slice("webview://".length);
+  var fragment = text.indexOf("#"), route = "";
+  if (fragment >= 0) {
+    var suffix = text.slice(fragment);
+    if (webPage || /^#[/!]/.test(suffix)) route = suffix;
+    text = text.slice(0, fragment);
+  }
+  return text.replace(/\/+$/, "").toLowerCase() + route;
 }
 
 function mergePhoneEntries(results) {
@@ -1352,7 +1376,7 @@ function cleanEpgUrls() {
   for (var i = 0; i < epgUrls.length; i++) {
     var value = String(epgUrls[i] || "").replace(/^\s+|\s+$/g, "");
     if (!value) continue;
-    var problem = /^(rtp|udp|rtsp):\/\//i.test(value) ? "直播流或组播地址不能作为节目单地址" : playlistAddressProblem(value, true);
+    var problem = isDirectLiveSource(value) ? "直播流或组播地址不能作为节目单地址" : playlistAddressProblem(value, true);
     if (problem) throw new Error("节目单地址 " + (i + 1) + "：" + problem);
     if (!seen[value]) {
       seen[value] = true;
