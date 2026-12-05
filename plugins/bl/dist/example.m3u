@@ -1,0 +1,3 @@
+#EXTM3U
+#EXTINF:-1 group-title="视频",BL 哔哩哔哩
+https://raw.githubusercontent.com/buhanzhe/NativeWasmTv/master/plugins/bl/dist/bl.jar?sha256=199b2519d93b18f21945cadff53d77a32d76fde53df49d6249004b3f81d91239
