@@ -210,7 +210,7 @@ final class HlsProxyServer implements Closeable {
         synchronized (resolvedPlaylists) {
             if (!running || playbackSuspended || manifestAhead != null
                     || !startup && !url.equals(manifestAheadUrl)) return;
-            FutureTask<TimedManifest> next = new FutureTask<>(() -> new TimedManifest(fetchNetwork(url)));
+            FutureTask<TimedManifest> next = new FutureTask<>(() -> new TimedManifest(fetchNetwork(url, null)));
             manifestAhead = next;
             manifestAheadRequestUrl = url;
             try { manifestAheadWorker.execute(next); }
@@ -249,6 +249,7 @@ final class HlsProxyServer implements Closeable {
     HlsStartupManifest.Result prepareManifest(String url)throws IOException {
         if(needsSpecialDecrypt(url)||needsCjsTransform(url))return null;
         readingStartupManifest=true;
+        detectedMediaUrl=null;
         try {
             HlsStartupManifest.Result prepared = HlsStartupManifest.prepare(new HlsStartupManifest.Transport() {
                 public String playlist(String address)throws IOException {
@@ -265,12 +266,19 @@ final class HlsProxyServer implements Closeable {
             },url);
             continuousTsPlaylist = prepared == null ? null : url;
             return prepared;
+        } catch (MediaInsteadOfPlaylist media) {
+            if (catchupStart >= 0 || !url.equals(media.url)) throw media;
+            // Only a plain root URL can fall back. Do not skip catch-up
+            // validation or mistake one variant for the entire master.
+            detectedMediaUrl = url;
+            continuousTsPlaylist = null;
+            return null;
         } finally {readingStartupManifest=false;}
     }
     String playerHlsUrl(String url) {
         systemPlayerStartsAtFirst = Build.VERSION.SDK_INT <= 15;
         synchronized (sourceProbeLock) { deferStartupMetadata = true; playbackVideoReady = false; }
-        return systemPlayerHlsUrl(url);
+        return url.equals(detectedMediaUrl) ? proxyUrl(url) : systemPlayerHlsUrl(url);
     }
     String legacyTsUrl(String url) {
         playerHlsUrl(url); // Retain the existing startup/history and metadata policy.
@@ -354,11 +362,13 @@ final class HlsProxyServer implements Closeable {
     private static final int CCTV_LIVE_EDGE_HOLD_BACK_SEGMENTS = 2;
     private static final int CCTV_MIN_PLAYABLE_SEGMENTS = 2;
     private static final int TS_RESOLUTION_PROBE_BYTES = 384 * 1024;
-    private static final int MAX_PLAYLIST_RESPONSE_BYTES = 2 * 1024 * 1024;
     // Allow room for concurrent workers, decrypt buffers and the player on small heaps.
     // This bounds whole-response buffering, not streamed media bitrate/resolution.
     private static final int MAX_BUFFERED_RESPONSE_BYTES = (int) Math.max(256 * 1024,
             Math.min(16 * 1024 * 1024L, Runtime.getRuntime().maxMemory() / 16));
+    // A long VOD manifest also needs memory for decoded lines and rewritten URLs.
+    // Keep the old allowance on small heaps and scale up to 8 MiB on larger devices.
+    private static final int MAX_PLAYLIST_RESPONSE_BYTES = Math.min(8 * 1024 * 1024, MAX_BUFFERED_RESPONSE_BYTES);
     private static final int STREAM_COPY_BUFFER_BYTES = 64 * 1024;
     static final String DEFAULT_USER_AGENT = "nTv/1.0";
     private static final String CARRIER_IPTV_USER_AGENT = "okhttp/3.10.0";
@@ -395,6 +405,7 @@ final class HlsProxyServer implements Closeable {
     private volatile boolean continuousTsMode;
     private volatile boolean continuousTsUnsupported;
     private volatile String continuousTsPlaylist;
+    private volatile String detectedMediaUrl;
     boolean supportsContinuousTs() { return !continuousTsUnsupported; }
     boolean canStartContinuousTs(String url) {
         return url != null && url.equals(continuousTsPlaylist) && supportsContinuousTs() && !finiteMedia;
@@ -1201,8 +1212,8 @@ final class HlsProxyServer implements Closeable {
                 streamH5eSegment(originUrl, output);
                 return;
             }
-            ProxyResponse response = fetch(originUrl);
-            if (!running) {
+            ProxyResponse response = fetch(originUrl, output);
+            if (response == null || !running) {
                 return;
             }
             boolean transportStream = isTransportStream(originUrl, response.contentType);
@@ -1398,6 +1409,12 @@ final class HlsProxyServer implements Closeable {
     }
 
     private ProxyResponse fetch(String originUrl) throws IOException {
+        return fetch(originUrl, null);
+    }
+
+    // Only a player request can consume a stream. A null result means that the
+    // response was already sent, and must not be cached or written a second time.
+    private ProxyResponse fetch(String originUrl, OutputStream player) throws IOException {
         if (!running) throw new SocketException("Proxy closed");
         if (playbackSuspended) throw new java.io.InterruptedIOException("HLS downloads suspended");
         byte[] startup = startupPlaylists.take(originUrl, SystemClock.elapsedRealtime());
@@ -1411,12 +1428,12 @@ final class HlsProxyServer implements Closeable {
         }
         ProxyResponse ahead = takeManifestAhead(originUrl);
         if (ahead != null) { startManifestAhead(originUrl); return ahead; }
-        ProxyResponse response = fetchNetwork(originUrl);
-        startManifestAhead(originUrl);
+        ProxyResponse response = fetchNetwork(originUrl, player);
+        if (response != null) startManifestAhead(originUrl);
         return response;
     }
 
-    private ProxyResponse fetchNetwork(String originUrl) throws IOException {
+    private ProxyResponse fetchNetwork(String originUrl, OutputStream player) throws IOException {
         if (playbackSuspended) throw new java.io.InterruptedIOException("HLS downloads suspended");
         if (metadataProbeMode) synchronized (probeManifests) {
             ProbeManifestSnapshot saved = probeManifests.get(originUrl);
@@ -1431,7 +1448,8 @@ final class HlsProxyServer implements Closeable {
             if (playbackSuspended || Thread.currentThread().isInterrupted())
                 throw new java.io.InterruptedIOException("HLS download cancelled");
             try {
-                ProxyResponse response = fetchOnce(originUrl);
+                ProxyResponse response = fetchOnce(originUrl, player);
+                if (response == null) return null;
                 if (metadataProbeMode && response.body.length <= 256 * 1024 && isPlaylistBody(response.body))
                     synchronized (probeManifests) {
                         probeManifests.put(originUrl,new ProbeManifestSnapshot(response));
@@ -1439,6 +1457,7 @@ final class HlsProxyServer implements Closeable {
                     }
                 return response;
             } catch (IOException error) {
+                if (error instanceof StreamingResponseException) throw error;
                 lastError = error;
                 boolean edgeNotReady = isCctvEdgeNotReady(error, originUrl);
                 noteHttp2Failure(originUrl, error);
@@ -1492,7 +1511,7 @@ final class HlsProxyServer implements Closeable {
                 || message.startsWith("Upstream HTTP 429"));
     }
 
-    private ProxyResponse fetchOnce(String originUrl) throws IOException {
+    private ProxyResponse fetchOnce(String originUrl, OutputStream player) throws IOException {
         long fetchStartedAt = SystemClock.elapsedRealtime();
         if (!running) {
             throw new SocketException("Proxy closed");
@@ -1503,7 +1522,9 @@ final class HlsProxyServer implements Closeable {
         }
         AesSegmentKey aesKey = aesSegmentKey(originUrl);
         if (aesKey != null) {
-            return new ProxyResponse("video/MP2T", decryptAes128Segment(originUrl, aesKey));
+            byte[] clear = decryptAes128Segment(originUrl, aesKey,
+                    finiteMedia && !metadataProbeMode && !byteRangeMediaPlaylist ? player : null);
+            return clear == null ? null : new ProxyResponse("video/MP2T", clear);
         }
         if (isTransportStream(originUrl, null) && needsH5eDecrypt(originUrl)) {
             return new ProxyResponse("video/MP2T", getCctvSegment(originUrl));
@@ -1530,19 +1551,42 @@ final class HlsProxyServer implements Closeable {
             }
 
             String contentType = connection.getContentType();
-            boolean mediaResponse = !isPlaylist(originUrl,contentType)
-                    && (segmentDurations.containsKey(originUrl) || isTransportStream(originUrl,contentType));
-            byte[] body = readUpstreamFully(connection.getInputStream(),
-                    contentLength(connection), isPlaylist(originUrl, contentType)
-                            ? MAX_PLAYLIST_RESPONSE_BYTES : MAX_BUFFERED_RESPONSE_BYTES,mediaResponse);
+            boolean playlist = isPlaylist(originUrl, contentType);
+            long length = contentLength(connection);
+            InputStream input = connection.getInputStream();
+            // An extension or MIME type alone cannot distinguish a manifest from
+            // a live TS/FLV response. Never decode binary media as a playlist.
+            if ((playlist || player != null || readingStartupManifest) && !needsSpecialDecrypt(originUrl)
+                    && !needsCjsTransform(originUrl) && !dolbyInitUrls.contains(originUrl)) {
+                BufferedInputStream probe = new BufferedInputStream(input);
+                byte[] prefix = HttpStreamResolver.peekPrefix(probe);
+                boolean hasMarker = isPlaylistBody(prefix);
+                if (hasMarker) playlist = true;
+                String mediaType = hasMarker ? null : HttpStreamResolver.mediaType(prefix, contentType);
+                if (mediaType != null) {
+                    if (player == null) {
+                        // A speculative manifest GET must not consume a live stream.
+                        probe.close();
+                        throw new MediaInsteadOfPlaylist(originUrl, mediaType);
+                    }
+                    responseConsumed = true; // streamUpstream now owns the connection, even on failure.
+                    streamUpstream(originUrl, null, player, false, new OpenMedia(connection, probe, mediaType));
+                    return null;
+                }
+                input = probe;
+            }
+            boolean mediaResponse = !playlist
+                    && (segmentDurations.containsKey(originUrl) || isTransportStream(originUrl, contentType));
+            byte[] body = readUpstreamFully(input, length,
+                    playlist ? MAX_PLAYLIST_RESPONSE_BYTES : MAX_BUFFERED_RESPONSE_BYTES, mediaResponse);
             responseConsumed = true;
-            if (body.length == 0 && isPlaylist(originUrl, contentType)) {
+            if (body.length == 0 && playlist) {
                 throw new IOException("HLS playlist response is empty");
             }
             if (!running) {
                 throw new SocketException("Proxy closed");
             }
-            if (isPlaylist(originUrl, contentType) || isPlaylistBody(body)) {
+            if (playlist || isPlaylistBody(body)) {
                 startupCost("清单", SystemClock.elapsedRealtime() - fetchStartedAt);
                 long rewriteStarted = SystemClock.elapsedRealtime();
                 /* HttpURLConnection follows redirects, but HLS relative URIs are
@@ -1551,10 +1595,10 @@ final class HlsProxyServer implements Closeable {
                  * to a short-lived edge host; resolving its segments against the
                  * gateway produces valid-looking URLs that all return 404. */
                 String responseUrl = connection.getURL().toString();
-                String playlist = rewritePlaylist(originUrl, responseUrl,
+                String rewritten = rewritePlaylist(originUrl, responseUrl,
                         new String(body, UTF_8));
                 startupCost("清单处理", SystemClock.elapsedRealtime() - rewriteStarted);
-                return new ProxyResponse("application/vnd.apple.mpegurl", playlist.getBytes(UTF_8));
+                return new ProxyResponse("application/vnd.apple.mpegurl", rewritten.getBytes(UTF_8));
             }
 
             if (dolbyInitUrls.contains(originUrl)) normalizeDolbyInit(body, 0, body.length);
@@ -1567,12 +1611,46 @@ final class HlsProxyServer implements Closeable {
         }
     }
 
+    private static final class MediaInsteadOfPlaylist extends IOException {
+        final String url;
+        MediaInsteadOfPlaylist(String url, String type) {
+            super("上游返回了媒体流（" + type + "），无法按 HLS 清单读取");
+            this.url = url;
+        }
+    }
+
     final HlsDecoderHandoff decoderHandoff = new HlsDecoderHandoff();
 
     private String rewritePlaylist(String policyUrl, String responseUrl, String body)
             throws IOException {
+        if (body.startsWith("\ufeff")) body = body.substring(1);
+        checkPlaylistExpansion(responseUrl, body);
         return decoderHandoff.playlist(responseUrl,
                 rewritePlaylistContent(policyUrl, responseUrl, body));
+    }
+
+    // A small file can still contain hundreds of thousands of short relative
+    // URLs. Bound line objects and repeated proxy/base prefixes before split()
+    // and Base64 expansion. The input and decoded text have separate byte caps.
+    private static void checkPlaylistExpansion(String url, String body) throws IOException {
+        long remaining = 4L * MAX_BUFFERED_RESPONSE_BYTES;
+        int query = url.indexOf('?');
+        int baseLength = url.lastIndexOf('/', query < 0 ? url.length() : query) + 1;
+        for (int start = 0; start < body.length(); ) {
+            int end = body.indexOf('\n', start);
+            if (end < 0) end = body.length();
+            remaining -= 64; // line object, backing storage and array slot
+            while (start < end && body.charAt(start) <= ' ') start++;
+            if (start < end && body.charAt(start) != '#') {
+                remaining -= 128; // proxy prefix in the builder and final string
+                if (!body.regionMatches(true, start, "https://", 0, 8)
+                        && !body.regionMatches(true, start, "http://", 0, 7)) {
+                    remaining -= 4L * baseLength;
+                }
+            }
+            if (remaining < 0) throw new IOException("HLS 清单分片过多或地址过长，超出设备内存预算");
+            start = end + 1;
+        }
     }
 
     private String rewritePlaylistContent(String policyUrl, String responseUrl, String body)
@@ -1664,11 +1742,10 @@ final class HlsProxyServer implements Closeable {
      */
     private boolean canStreamWithoutRewrite(String originUrl) {
         if (dolbyInitUrls.contains(originUrl)) return false;
-        if (needsSpecialDecrypt(originUrl) || isPlaylist(originUrl, null)) {
-            return false;
-        }
-        // Manifest-declared media need not have .ts/.m4s suffixes (PHP/signed URLs).
+        if (needsSpecialDecrypt(originUrl)) return false;
+        // A signed segment URL can itself contain ".m3u8" in its query.
         if(segmentDurations.containsKey(originUrl))return true;
+        if (isPlaylist(originUrl, null)) return false;
         try {
             String path = URI.create(originUrl).getPath().toLowerCase(Locale.US);
             return path.endsWith(".ts") || path.endsWith(".m4s")
@@ -1688,6 +1765,22 @@ final class HlsProxyServer implements Closeable {
 
     private void streamUpstream(String originUrl, String rangeHeader, OutputStream output, boolean directMedia)
             throws IOException {
+        streamUpstream(originUrl, rangeHeader, output, directMedia, null);
+    }
+
+    private static final class OpenMedia {
+        final HttpURLConnection connection;
+        final InputStream input;
+        final String type;
+        OpenMedia(HttpURLConnection connection, InputStream input, String type) {
+            this.connection = connection;
+            this.input = input;
+            this.type = type;
+        }
+    }
+
+    private void streamUpstream(String originUrl, String rangeHeader, OutputStream output, boolean directMedia,
+            OpenMedia opened) throws IOException {
         IOException lastError = null;
         long requestStarted = SystemClock.elapsedRealtime();
         for (int attempt = 1; attempt <= UPSTREAM_MAX_ATTEMPTS; attempt++) {
@@ -1695,29 +1788,33 @@ final class HlsProxyServer implements Closeable {
             boolean responseStarted = false;
             boolean responseCompleted = false;
             try {
-                connection = openUpstreamConnection(originUrl);
-                connection.setConnectTimeout(UPSTREAM_CONNECT_TIMEOUT_MS);
-                connection.setReadTimeout(UPSTREAM_READ_TIMEOUT_MS);
-                connection.setInstanceFollowRedirects(true);
-                applyRequestHeaders(connection, originUrl);
-                // Resume offsets must refer to the original media bytes, not
-                // an automatically decompressed HTTP content encoding.
-                connection.setRequestProperty("Accept-Encoding", "identity");
-                if (rangeHeader != null) {
-                    connection.setRequestProperty("Range", rangeHeader);
-                    // HLS byte ranges are separate, fully consumed HTTP bodies.
-                    // Keep their shared TLS connection instead of handshaking per range.
-                    if (android.os.Build.VERSION.SDK_INT <= 19 && !byteRangeMediaPlaylist) {
-                        connection.setRequestProperty("Connection", "close");
+                if (opened != null) {
+                    connection = opened.connection;
+                } else {
+                    connection = openUpstreamConnection(originUrl);
+                    connection.setConnectTimeout(UPSTREAM_CONNECT_TIMEOUT_MS);
+                    connection.setReadTimeout(UPSTREAM_READ_TIMEOUT_MS);
+                    connection.setInstanceFollowRedirects(true);
+                    applyRequestHeaders(connection, originUrl);
+                    // Resume offsets must refer to the original media bytes, not
+                    // an automatically decompressed HTTP content encoding.
+                    connection.setRequestProperty("Accept-Encoding", "identity");
+                    if (rangeHeader != null) {
+                        connection.setRequestProperty("Range", rangeHeader);
+                        // HLS byte ranges are separate, fully consumed HTTP bodies.
+                        // Keep their shared TLS connection instead of handshaking per range.
+                        if (android.os.Build.VERSION.SDK_INT <= 19 && !byteRangeMediaPlaylist) {
+                            connection.setRequestProperty("Connection", "close");
+                        }
                     }
+                    connection.connect();
                 }
-                connection.connect();
                 int status = connection.getResponseCode();
                 if (status != HttpURLConnection.HTTP_OK
                         && status != HttpURLConnection.HTTP_PARTIAL) {
                     throw new IOException("Upstream HTTP " + status);
                 }
-                String contentType = sanitizeHeaderValue(connection.getContentType());
+                String contentType = sanitizeHeaderValue(opened != null ? opened.type : connection.getContentType());
                 if (contentType == null) {
                     contentType = "application/octet-stream";
                 }
@@ -1730,7 +1827,7 @@ final class HlsProxyServer implements Closeable {
                 LiteChunkedOutputStream chunks=chunked?new LiteChunkedOutputStream(output):null;
                 OutputStream mediaOutput=chunked?chunks:output;
 
-                InputStream upstream = connection.getInputStream();
+                InputStream upstream = opened != null ? opened.input : connection.getInputStream();
                 StreamRange originalRange = status == HttpURLConnection.HTTP_PARTIAL
                         ? StreamRange.parse(contentRange, contentLength)
                         : contentLength > 0 && (directMedia || canStreamWithoutRewrite(originUrl))
@@ -1835,7 +1932,7 @@ final class HlsProxyServer implements Closeable {
                 if (responseStarted) {
                     throw new StreamingResponseException(error);
                 }
-                if (attempt == UPSTREAM_MAX_ATTEMPTS
+                if (opened != null || attempt == UPSTREAM_MAX_ATTEMPTS
                         || !isRetryableUpstreamError(error, originUrl)) {
                     throw error;
                 }
@@ -1911,7 +2008,8 @@ final class HlsProxyServer implements Closeable {
             }
         }
         StringBuilder result = new StringBuilder(sourceLength + 256);
-        List<String> mediaSegments = new ArrayList<String>();
+        boolean prefetch = livePlaylist && !readingStartupManifest;
+        List<String> mediaSegments = prefetch ? new ArrayList<String>() : Collections.<String>emptyList();
         long sequence = parseMediaSequence(lines);
         AesPlaylistKey currentKey = null;
         String durationTag = null;
@@ -1948,7 +2046,7 @@ final class HlsProxyServer implements Closeable {
                     rememberSegmentDuration(absolute, Collections.singletonList(durationTag));
                     durationTag = null;
                 }
-                mediaSegments.add(absolute);
+                if (prefetch) mediaSegments.add(absolute);
                 if (currentKey != null) {
                     byte[] iv = currentKey.explicitIv == null
                             ? sequenceIv(sequence) : currentKey.explicitIv;
@@ -1963,7 +2061,7 @@ final class HlsProxyServer implements Closeable {
             }
             result.append(rewritePlaylistTagUris(base, line)).append('\n');
         }
-        if (livePlaylist && !readingStartupManifest) {
+        if (prefetch) {
             boolean startupPrefetched = false;
             if (genericStartupPrefetchSegments == 0 && !byteRangeMediaPlaylist) {
                 // Both tasks run in the background. The player waits only for
@@ -2293,10 +2391,11 @@ final class HlsProxyServer implements Closeable {
 
     private byte[] decryptAes128Segment(String originUrl, AesSegmentKey segmentKey)
             throws IOException {
-        byte[] encrypted = downloadRaw(originUrl);
-        if ((encrypted.length & 15) != 0) {
-            throw new IOException("AES-128 segment length is not block aligned");
-        }
+        return decryptAes128Segment(originUrl, segmentKey, null);
+    }
+
+    private byte[] decryptAes128Segment(String originUrl, AesSegmentKey segmentKey, OutputStream player)
+            throws IOException {
         byte[] key;
         synchronized (aesKeyCache) {
             key = aesKeyCache.get(segmentKey.keyUrl);
@@ -2315,10 +2414,20 @@ final class HlsProxyServer implements Closeable {
                 aesKeyCache.put(segmentKey.keyUrl, key);
             }
         }
+        Cipher cipher;
         try {
-            Cipher cipher = Cipher.getInstance("AES/CBC/NoPadding");
+            cipher = Cipher.getInstance("AES/CBC/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"),
                     new IvParameterSpec(segmentKey.iv));
+        } catch (java.security.GeneralSecurityException error) {
+            throw new IOException("Unable to initialize AES-128 HLS segment", error);
+        }
+        byte[] encrypted = downloadRaw(originUrl, player, cipher);
+        if (encrypted == null) return null; // Already streamed to this player.
+        if ((encrypted.length & 15) != 0) {
+            throw new IOException("AES-128 segment length is not block aligned");
+        }
+        try {
             long started = SystemClock.elapsedRealtime();
             byte[] decrypted = cipher.doFinal(encrypted);
             logDecryptedSegmentCost(originUrl, SystemClock.elapsedRealtime() - started);
@@ -2344,6 +2453,10 @@ final class HlsProxyServer implements Closeable {
     }
 
     private byte[] downloadRaw(String originUrl) throws IOException {
+        return downloadRaw(originUrl, null, null);
+    }
+
+    private byte[] downloadRaw(String originUrl, OutputStream player, Cipher cipher) throws IOException {
         long downloadStarted = SystemClock.elapsedRealtime();
         HttpURLConnection connection = null;
         boolean consumed = false;
@@ -2356,6 +2469,23 @@ final class HlsProxyServer implements Closeable {
             int status = connection.getResponseCode();
             if (status < 200 || status >= 300) {
                 throw new IOException("Upstream HTTP " + status);
+            }
+            long length = contentLength(connection);
+            if (player != null && (length < 0 || length > Math.min(MAX_BUFFERED_RESPONSE_BYTES, 2 * 1024 * 1024))) {
+                if (length >= 0 && (length & 15) != 0) {
+                    throw new IOException("AES-128 segment length is not block aligned");
+                }
+                InputStream body = connection.getInputStream();
+                try (InputStream input = new UpstreamInputStream(body, true)) {
+                    streamAesSegment(input, player, cipher, length, originUrl);
+                    consumed = true;
+                    lastMediaSegmentServedAt = SystemClock.elapsedRealtime();
+                } catch (IOException | RuntimeException error) {
+                    // Once the HTTP response starts we must never append a retry or a 502.
+                    throw new StreamingResponseException(error instanceof IOException
+                            ? (IOException) error : new IOException(error));
+                }
+                return null;
             }
             byte[] body = readUpstreamFully(connection.getInputStream(),
                     connection.getContentLength(),MAX_BUFFERED_RESPONSE_BYTES,
@@ -2372,6 +2502,42 @@ final class HlsProxyServer implements Closeable {
                 startupCost("失败请求", SystemClock.elapsedRealtime() - downloadStarted);
                 connection.disconnect();
             }
+        }
+    }
+
+    // Preserve the same CBC/NoPadding representation as the whole-segment path.
+    // Large VOD segments can exceed the heap budget even on a 720p display.
+    private void streamAesSegment(InputStream input, OutputStream player, Cipher cipher,
+            long length, String url) throws IOException {
+        byte[] block = streamCopyBuffer.get();
+        byte[] clear = new byte[block.length + 32];
+        HlsSegmentBitrate.Sample sample = segmentBitrate.begin(url);
+        long received = 0;
+        try {
+            writeStreamingHeaders(player, 200, "video/MP2T", length, null);
+            int count;
+            while ((count = input.read(block)) != -1) {
+                if (!running || playbackSuspended || Thread.currentThread().isInterrupted())
+                    throw new java.io.InterruptedIOException("HLS download cancelled");
+                received += count;
+                if (length >= 0 && received > length) throw new IOException("Oversized AES-128 segment");
+                int written = cipher.update(block, 0, count, clear, 0);
+                if (written > 0) {
+                    if (sample != null) sample.add(clear, 0, written);
+                    player.write(clear, 0, written);
+                }
+            }
+            if (received == 0 || (received & 15) != 0 || length >= 0 && received != length)
+                throw new IOException("Truncated AES-128 segment");
+            int finalBytes = cipher.doFinal(clear, 0);
+            if (finalBytes > 0) {
+                if (sample != null) sample.add(clear, 0, finalBytes);
+                player.write(clear, 0, finalBytes);
+            }
+            player.flush();
+            if (sample != null) segmentBitrate.complete(sample, SystemClock.elapsedRealtime());
+        } catch (java.security.GeneralSecurityException error) {
+            throw new IOException("Unable to stream AES-128 HLS segment", error);
         }
     }
 

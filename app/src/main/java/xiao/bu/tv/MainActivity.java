@@ -3876,6 +3876,8 @@ public final class MainActivity extends Activity implements TvUiPlugin.Listener,
                     .put("backgroundPlayback",backgroundPlaybackEnabled).put("groupPasswordRequired",groupPasswordRequired)
                     .put("dnsMode", NetworkClient.getDnsMode())
                     .put("autoStart", autoStart)
+                    .put("autoStartDelaySeconds", Build.VERSION.SDK_INT < 29
+                            ? BootReceiver.delaySeconds(this) : JSONObject.NULL)
                     .put("decodeMode", defaultDecodeMode).put("currentDecodeMode",decodeMode)
                     .put("videoRenderMode", getSharedPreferences(PREFERENCES, MODE_PRIVATE).getString(DirectVideoView.RENDER_KEY, "surface"))
                     .put("playerEngine", playerEngine)
@@ -5724,10 +5726,12 @@ public final class MainActivity extends Activity implements TvUiPlugin.Listener,
             if(rememberChannelDecode&&quickChannel==null)playbackMemory.rememberDecode(playbackMemoryKey(currentGroup(),currentChannel()),mode);
             else {defaultDecodeMode=mode;getSharedPreferences(PREFERENCES,MODE_PRIVATE).edit().putString(DECODE_MODE,mode).apply();}
         }
+        if (request.has("autoStartDelaySeconds")) {
+            BootReceiver.setDelaySeconds(this, request.getInt("autoStartDelaySeconds"));
+        }
         if (request.has("autoStart")) {
             autoStart = request.optBoolean("autoStart", false);
-            getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
-                    .putBoolean(AUTO_START, autoStart).apply();
+            BootReceiver.setEnabled(this, autoStart);
             AppLog.i(TAG, "Boot auto start=" + autoStart);
         }
         if (request.has("continuousTsEnabled")) {
@@ -6293,7 +6297,7 @@ public final class MainActivity extends Activity implements TvUiPlugin.Listener,
                         }
                         if (ku9ScriptResolver != null) ku9ScriptResolver.cancel();
                         if (cjsSiteResolver != null) cjsSiteResolver.cancel();
-                        if (yangshipinResolver != null) yangshipinResolver.destroy();
+                        if (yangshipinResolver != null) yangshipinResolver.cancel();
                         if (webSourceView != null) webSourceView.closePage();
                         clearSniffedResources();
                         abortChannelSwitchAnimation();
@@ -7216,26 +7220,27 @@ public final class MainActivity extends Activity implements TvUiPlugin.Listener,
         if (groupIndex < 0) {
             groups = ChannelCatalog.restorePlayableGroups();
             groupIndex = ChannelCatalog.playableGroupIndex(groups, currentGroupIndex);
+            if (groupIndex < 0) {
+                // Use the built-in snapshot for this read only. Don't overwrite
+                // a concurrent playlist refresh or save a synthetic user group.
+                groups = ChannelCatalog.startupGroups(null);
+                groupIndex = 0;
+            }
         }
         currentGroupIndex = groupIndex;
         ChannelCatalog.Group group = groups[groupIndex];
-        if (group.channels != null && group.channels.length > 0) {
-            currentChannelIndex = ChannelCatalog.wrapIndex(
-                    group.channels, currentChannelIndex);
-        }
+        currentChannelIndex = ChannelCatalog.wrapIndex(group.channels, currentChannelIndex);
         return group;
     }
 
     private Channel currentChannel() {
-        if (quickChannel != null) return quickChannel;
-        if (multimediaReceiverChannel != null) return multimediaReceiverChannel;
+        Channel temporary = quickChannel;
+        if (temporary != null) return temporary;
+        Channel receiver = multimediaReceiverChannel;
+        if (receiver != null) return receiver;
         ChannelCatalog.Group group = currentGroup();
-        if (group.channels == null || group.channels.length == 0) {
-            throw new IllegalStateException("当前分组没有频道");
-        }
-        currentChannelIndex = ChannelCatalog.wrapIndex(
-                group.channels, currentChannelIndex);
-        return group.channels[currentChannelIndex];
+        int index = ChannelCatalog.wrapIndex(group.channels, currentChannelIndex);
+        return group.channels[index];
     }
 
     private static int catalogSource(ChannelCatalog.Group group, Channel channel) {
@@ -9298,6 +9303,24 @@ public final class MainActivity extends Activity implements TvUiPlugin.Listener,
                     preparePluginVideoOutput();
                     showLoading(channel.name, "正在解析播放地址");
                 }
+                private boolean ensureMediaProxy() {
+                    if (proxy != null) return true;
+                    // A decode limit retires the proxy but leaves the same plugin
+                    // channel open. A lower-quality retry does not switch channels.
+                    try {
+                        resetProxyForChannelSwitch();
+                        return true;
+                    } catch (IOException error) {
+                        AppLog.e(TAG, "Unable to restart plugin media proxy", error);
+                        String reason = "媒体代理启动失败，请重试";
+                        recordLoadError(reason);
+                        if (!returnFromFailedJarPlayback(reason)) {
+                            if (jarChannelRuntime.resumeFromVod()) stopPluginVod();
+                            status(reason);
+                        }
+                        return false;
+                    }
+                }
                 public void play(String url) {
                     if (!ownsChannelPresentation(requestId)) return;
                     concealIncomingChannel(requestId, true);
@@ -9306,6 +9329,7 @@ public final class MainActivity extends Activity implements TvUiPlugin.Listener,
                             || media.getHost() == null || JarChannelSource.matches(url)) {
                         status("插件返回的音频地址无效"); return;
                     }
+                    if (!ensureMediaProxy()) return;
                     preparedPluginVideoOutput = null;
                     startResolvedPlayer(channel, url, true);
                 }
@@ -9318,6 +9342,7 @@ public final class MainActivity extends Activity implements TvUiPlugin.Listener,
                         status("插件返回的播放地址无效");
                         return;
                     }
+                    if (!ensureMediaProxy()) return;
                     missingCodecSoftwareRetryRequestId = -1;
                     missingHardwareCodecRequestId = -1;
                     missingHardwareCodecMime = "";
@@ -11582,9 +11607,13 @@ public final class MainActivity extends Activity implements TvUiPlugin.Listener,
             if (proxy == null) throw new IOException("DASH 媒体代理不可用");
             nextPlayer.setDataSource(proxy.legacyDashUrl(streamUrl));
         }
-        else nextPlayer.setDataSource(handoffPlaylist != null && proxy != null
-                    ? proxy.playerHlsUrl(handoffPlaylist) : directDataSource ? streamUrl
-                    : directHttpMedia ? proxy.mediaUrl(streamUrl) : proxy.playerHlsUrl(streamUrl));
+        else {
+            HlsProxyServer playbackProxy = proxy;
+            if (playbackProxy == null && !directDataSource) throw new IOException("媒体代理已关闭，请重试");
+            nextPlayer.setDataSource(handoffPlaylist != null && playbackProxy != null
+                    ? playbackProxy.playerHlsUrl(handoffPlaylist) : directDataSource ? streamUrl
+                    : directHttpMedia ? playbackProxy.mediaUrl(streamUrl) : playbackProxy.playerHlsUrl(streamUrl));
+        }
         logChannelSwitchStage(sourceRequestId, "player-open-requested");
         if (playerReleaseComplete.getCount() != 0L && proxy != null && catchupProgram == null
                 && handoffPlaylist == null && !legacyDash && !localDataSource && !directDataSource && !directHttpMedia) {
@@ -11711,7 +11740,8 @@ public final class MainActivity extends Activity implements TvUiPlugin.Listener,
             return false;
         }
         return value.contains(".m3u8") || value.contains("format=m3u8")
-                || value.contains("type=m3u8");
+                || value.contains("type=m3u8")
+                || value.contains("/m3u8/") && HttpStreamResolver.isExplicitHlsUrl(sourceUrl);
     }
 
     /** Non-HLS media; HTTPS uses the Java streaming/TLS proxy on the playing device. */
@@ -19159,6 +19189,7 @@ public final class MainActivity extends Activity implements TvUiPlugin.Listener,
     @Override
     protected void onResume() {
         super.onResume();
+        BootReceiver.onForeground(this);
         TvUiPlugin.attach(this,this);
         if (Build.VERSION.SDK_INT >= 21) {
             if (channelMediaSession == null) {
