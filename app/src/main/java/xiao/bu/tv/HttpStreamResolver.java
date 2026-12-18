@@ -1,5 +1,6 @@
 package xiao.bu.tv;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -110,6 +111,14 @@ final class HttpStreamResolver {
                     || uri.getHost() == null || uri.getUserInfo() != null) return false;
             String path = uri.getPath();
             if (path != null && path.toLowerCase(Locale.US).endsWith(".m3u8")) return true;
+            // TVBox also returns signed routes such as /m3u8/69384?auth_key=...
+            // Keep the signature intact and leave segments and keys on the media path.
+            if (path != null) {
+                int slash = path.lastIndexOf('/');
+                if (slash >= 5 && slash + 1 < path.length()
+                        && path.regionMatches(true, slash - 5, "/m3u8/", 0, 6)
+                        && path.indexOf('.', slash + 1) < 0) return true;
+            }
             String query = uri.getRawQuery();
             if (query != null) for (String parameter : query.split("&")) {
                 if ("format=m3u8".equalsIgnoreCase(parameter)
@@ -507,6 +516,25 @@ final class HttpStreamResolver {
                 || (bytes[0]&255)==254 && (bytes[1]&255)==255);
         String value = new String(bytes, utf16 ? "UTF-16" : "UTF-8").trim();
         return value.startsWith("\ufeff") ? value.substring(1).trim() : value;
+    }
+
+    /** A gateway may label a continuous stream as mpegurl. Leave the prefix
+     * in the same response for the player, including on short network reads. */
+    static byte[] peekPrefix(BufferedInputStream input) throws IOException {
+        input.mark(PROBE_BYTES);
+        byte[] bytes = readPrefix(input);
+        input.reset();
+        return bytes;
+    }
+
+    static String mediaType(byte[] bytes, String contentType) {
+        if (startsWithTransportStream(bytes)) return "video/MP2T";
+        if (startsWithFlv(bytes)) return "video/x-flv";
+        String type = normalizeContentType(contentType);
+        if (!type.contains("mpegurl") && (type.startsWith("audio/") || type.startsWith("video/"))
+                && !looksLikeText(bytes)) return type;
+        if (startsWithMp4(bytes)) return "video/mp4";
+        return startsWithOtherMedia(bytes) ? "application/octet-stream" : null;
     }
 
     /** Stop as soon as the prefix identifies media or HTML; never wait for EOF
